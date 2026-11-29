@@ -1,0 +1,46 @@
+{
+  "name": "goodnotes-web-mcp",
+  "version": "0.2.0",
+  "description": "MCP server and CLI that let AI assistants edit GoodNotes notebooks through GoodNotes Web: place images at exact positions, lay out slides, list items, search handwriting, undo. Synced to all devices.",
+  "type": "module",
+  "bin": {
+    "goodnotes-web-mcp": "src/cli.js"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/cli.js serve",
+    "login": "node src/cli.js login",
+    "smoke": "node test/smoke.js"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "goodnotes",
+    "goodnotes-web",
+    "notes",
+    "playwright",
+    "claude"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "playwright": "^1.65.1",
+    "pngjs": "^7.0.0",
+    "zod": "^4.6.7"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mgman03/goodnotes-web-mcp.git"
+  },
+  "homepage": "https://github.com/mgman03/goodnotes-web-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/mgman03/goodnotes-web-mcp/issues"
+  }
+}
