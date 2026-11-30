@@ -26,6 +26,10 @@ your notebook next to your handwritten notes.
 - **Text boxes** are created with GoodNotes' text tool at an exact page position.
 - The page↔screen mapping is measured from the page's border on screen, so positions are exact at any zoom.
   Item rectangles come from the editor's own selection data (exact to 0.1 pt), not from screenshots.
+- Nothing is tuned to one screen or window size. Toolbar buttons are found through GoodNotes' own state, not
+  by position. Values that depend on the GoodNotes UI are measured at runtime: the selection menu's padding
+  (by selecting one item at two zoom levels) and the text tool's click offset (from the first box created).
+  Page edges and ink are detected relative to the page's own colours.
 - Moving or resizing existing items still uses the mouse, and every result is checked against what the
   editor reports, using item ids.
 - Tools that change the view return a **screenshot**, so the assistant sees what it did.

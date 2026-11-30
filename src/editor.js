@@ -65,10 +65,15 @@ function inkBlobs(png, [x0, y0, x1, y1], skip = [], cell = 4) {
   if (cols <= 0 || rows <= 0) return [];
   const on = new Uint8Array(cols * rows), sample = new Int32Array(cols * rows * 2);
   const skipped = (x, y) => skip.some(r => x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]);
+  // The paper colour is the most common brightness in the region (white, cream, dark...). Ink differs from it
+  // clearly; the page's light grid or lines differ only a little.
+  const hist = new Uint32Array(256);
+  for (let y = y0; y < y1; y += 3) for (let x = x0; x < x1; x += 3) { const i = (y * W + x) * 4; hist[Math.min(d[i], d[i + 1], d[i + 2])]++; }
+  const paper = hist.indexOf(Math.max(...hist));
   for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
     const i = (y * W + x) * 4, R = d[i], G = d[i + 1], B = d[i + 2];
     const mx = Math.max(R, G, B), mn = Math.min(R, G, B);
-    if (mn < 185 || mx - mn > 45) {
+    if (Math.abs(mn - paper) > 70 || mx - mn > 45) {
       if (skipped(x, y)) continue;
       const c = ((y - y0) / cell | 0) * cols + ((x - x0) / cell | 0);
       if (!on[c]) { on[c] = 1; sample[2 * c] = x; sample[2 * c + 1] = y; }
@@ -164,17 +169,19 @@ async function install() {
   return res;
 }
 
-// The selection anchor's height includes this many screen px (room for the floating menu), at every zoom.
-const ANCHOR_PAD_PX = 56;
-// The text tool puts a new box's top-left corner this many page points up and left of the click.
-const TEXT_CLICK_OFFSET = 30.5;
 
 export class Editor {
   constructor(page, { documentId } = {}) {
     this.p = page;
     this.forcedDoc = documentId;
     this.t = null;          // page<->screen mapping of the current view {page, s, ox, oy}
-    this.ptPerPx = 0.24;    // inserted width = image size.width * ptPerPx (checked and corrected after each insert)
+    this.ptPerPx = 0.24;    // inserted width = image size.width * ptPerPx (a first guess, corrected after each insert)
+    // The selection anchor's height = item height + a fixed number of screen px (room for the floating menu).
+    // Measured per item type the first time it is needed (calibrateAnchorPad); text boxes have none.
+    this.anchorPad = { text: 0 };
+    // A text-tool click puts the new box's top-left this many page points up-left of the click. First guess;
+    // learned from the first box created (addText checks the result and redoes it if needed).
+    this.textOffset = 30.5;
     this.caps = {};
   }
 
@@ -242,19 +249,80 @@ export class Editor {
 
   viewport() { return this.p.evaluate(() => [innerWidth, innerHeight]); }
 
+  // Toolbar buttons in the top bar (used only by the fallback insert, when the internals are missing).
   toolbar() {
     return this.p.evaluate(() => [...document.querySelectorAll('button')].map(e => e.getBoundingClientRect())
       .filter(r => r.y < 50 && r.width && r.x > innerWidth * 0.3 && r.x < innerWidth * 0.7).map(r => [r.x + r.width / 2, r.y + r.height / 2]));
   }
 
+  // Screen centre of the toolbar button for a tool ('lasso', 'pen', 'text', 'eraser', ...). The buttons have no
+  // labels, so the button is found through GoodNotes' state: setting toolbar.tool in the store highlights the
+  // button, and the button whose look changed is the one. Works for any toolbar order or layout.
+  async toolButton(name) {
+    if (this.toolButtons?.[name]) return this.toolButtons[name];
+    const r = await this.p.evaluate(async name => {
+      const st = window.__gnStore; if (!st) return null;
+      const sleep = ms => new Promise(r => setTimeout(r, ms));
+      const buttons = () => [...document.querySelectorAll('button')].filter(e => { const r = e.getBoundingClientRect(); return r.width && r.bottom < innerHeight * 0.2; });
+      const set = tool => st.dispatch({ type: 'toolbar/tool_changed', payload: { tool } });
+      const orig = st.getState().toolbar?.tool;
+      if (orig === name) { set(name === 'pen' ? 'eraser' : 'pen'); await sleep(300); }
+      const list = buttons(), before = list.map(e => e.className);
+      set(name); await sleep(300);
+      // Two buttons swap looks: the old tool's button loses the active look and the new one gains it.
+      const after = list.map(e => e.className), ch = list.map((e, i) => i).filter(i => after[i] !== before[i]);
+      let hit = ch.filter(i => ch.some(j => j !== i && after[i] === before[j])).map(i => list[i]);
+      if (hit.length !== 1 && ch.length) { // otherwise: the changed button with the rarest new look
+        const n = i => after.filter(c => c === after[i]).length, best = Math.min(...ch.map(n));
+        hit = ch.filter(i => n(i) === best).map(i => list[i]);
+      }
+      set(orig); await sleep(300); // the editor itself only follows a real click; keep the store consistent
+      if (hit.length !== 1) return null;
+      const r = hit[0].getBoundingClientRect();
+      return [r.x + r.width / 2, r.y + r.height / 2];
+    }, name);
+    if (!r) fail(`could not find the toolbar button for the ${name} tool`);
+    (this.toolButtons ??= {})[name] = r;
+    return r;
+  }
+
+  // Select a tool with a real click on its button, and check that the editor switched.
+  async selectTool(name) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await this.p.mouse.click(...(await this.toolButton(name))); await this.sleep(250);
+      // with the lasso, the editor reports the selected item's kind (e.g. 'image', 'text') while something is selected
+      const now = await this.p.evaluate(() => [goodNotesWasmApi.editor.getSelectedTool(), window.__gnStore?.getState().toolbar?.tool]);
+      if (now[0] === name || (name === 'lasso' && now[1] === 'lasso')) { await this.blur(); return; }
+      this.toolButtons = null; // layout changed (window resized?): find the buttons again
+    }
+    fail(`could not select the ${name} tool`);
+  }
+
   blur() { return this.p.evaluate(() => document.activeElement?.blur?.()); }
-  async lassoTool() { const t = await this.toolbar(); await this.p.mouse.click(...t[0]); await this.sleep(300); await this.blur(); }
-    // Switching to the pen and back clears any selection without touching the canvas (a tap on the canvas could
+  lassoTool() { return this.selectTool('lasso'); }
+  // Switching to the pen and back clears any selection without touching the canvas (a tap on the canvas could
   // land on an item when zoomed in).
   async deselect() {
     await this.p.keyboard.press('Escape');
-    const t = await this.toolbar();
-    await this.p.mouse.click(...t[1]); await this.sleep(250); await this.p.mouse.click(...t[0]); await this.sleep(350); await this.blur();
+    await this.selectTool('pen'); await this.selectTool('lasso'); await this.sleep(100);
+  }
+
+  // Screen rectangles of small UI elements floating over the canvas (undo bubble, menus), which are not ink.
+  overlays() {
+    return this.p.evaluate(() => {
+      const layer = document.getElementById('paging-view-content'); if (!layer) return [];
+      const L = layer.getBoundingClientRect(), out = [];
+      for (const e of document.querySelectorAll('body *')) {
+        if (e.tagName === 'CANVAS' || layer.contains(e) || e.contains(layer)) continue;
+        const cs = getComputedStyle(e);
+        if ((cs.position !== 'fixed' && cs.position !== 'absolute') || cs.visibility === 'hidden' || cs.display === 'none' || +cs.opacity === 0) continue;
+        const r = e.getBoundingClientRect();
+        if (!r.width || !r.height || r.width * r.height > 0.25 * L.width * L.height) continue;
+        if (r.right <= L.left || r.left >= L.right || r.bottom <= L.top || r.top >= L.bottom) continue;
+        out.push([r.left - 4, r.top - 4, r.right + 4, r.bottom + 4]);
+      }
+      return out;
+    });
   }
   async shot() { return PNG.sync.read(await this.p.screenshot({ scale: 'css' })); }
 
@@ -276,6 +344,7 @@ export class Editor {
   // Scroll so the page rect r (page points) is centred in the view; remember the resulting mapping.
   async showRect(pageNo, r) {
     this.need('api');
+    this.lastShown = { pageNo, r };
     const pg = await this.pageByNumber(pageNo), doc = await this.doc();
     const s = await this.scale(), c = await this.canvas();
     const vw = c.w / s, vh = c.h / s; // visible size in points
@@ -322,14 +391,19 @@ export class Editor {
     const y0 = Math.max(c.y + 4, this.t.oy + 8), y1 = Math.min(c.y + c.h - 4, this.t.oy + hPx - 8);
     if (y1 - y0 < 40) return null;
     const rows = Array.from({ length: 30 }, (_, k) => Math.round(y0 + (y1 - y0) * k / 29));
-    const bg = m => m >= 216 && m <= 236, x0 = Math.max(6, Math.ceil(c.x)), x1 = Math.min(W - 7, Math.floor(c.x + c.w) - 1);
-    const centre = (x, y) => { let sw = 0, sx = 0; for (let k = -1; k <= 1; k++) { const w = Math.max(0, 222 - v(x + k, y)); sw += w; sx += w * (x + k); } return sx / sw + 0.5; };
+    const x0 = Math.max(7, Math.ceil(c.x)), x1 = Math.min(W - 8, Math.floor(c.x + c.w) - 1);
+    // Only relative brightness is used (no fixed colours): a line darker than both sides, a flat area outside,
+    // and a flat area inside that is clearly lighter than the outside (the page).
+    const flat = (a, b) => Math.abs(a - b) <= 4;
+    const centre = (x, y) => { const base = Math.max(v(x - 2, y), v(x + 2, y)); let sw = 0, sx = 0; for (let k = -1; k <= 1; k++) { const w = Math.max(0, base - v(x + k, y)); sw += w; sx += w * (x + k); } return (sw ? sx / sw : x) + 0.5; };
     const Ls = [], Rs = [];
     for (const y of rows) {
       for (let x = x0; x <= x1; x++) {
-        const m = v(x, y); if (m > 212 || m > v(x - 1, y) || m > v(x + 1, y)) continue; // a local dark dip
-        if (bg(v(x - 4, y)) && bg(v(x - 5, y)) && v(x + 3, y) >= 245 && v(x + 4, y) >= 245) Ls.push(centre(x, y));
-        if (bg(v(x + 4, y)) && bg(v(x + 5, y)) && v(x - 3, y) >= 245 && v(x - 4, y) >= 245) Rs.push(centre(x, y));
+        const m = v(x, y); if (m > v(x - 1, y) || m > v(x + 1, y)) continue; // local dark dip
+        const lo = v(x - 5, y), li = v(x + 4, y);
+        if (m < Math.min(lo, li) - 8 && flat(lo, v(x - 6, y)) && flat(li, v(x + 5, y)) && li > lo + 8) Ls.push(centre(x, y));
+        const ro = v(x + 5, y), ri = v(x - 4, y);
+        if (m < Math.min(ro, ri) - 8 && flat(ro, v(x + 6, y)) && flat(ri, v(x - 5, y)) && ri > ro + 8) Rs.push(centre(x, y));
       }
     }
     const pick = a => { // the most common position (within 1 px), if it is found in most rows
@@ -342,7 +416,8 @@ export class Editor {
     };
     const L = pick(Ls), R = pick(Rs);
     if (L != null && R != null) return (L + R) / 2 - wPx / 2; // both edges: centre-based, the line offsets cancel
-    if (L != null) return L + 1;   // the border line sits about 1 px outside the page
+    // one edge only: the page starts/ends where the line's dark dip ends (half its visible width inside it)
+    if (L != null) return L + 1;
     if (R != null) return R - 1 - wPx;
     return null;
   }
@@ -378,7 +453,15 @@ export class Editor {
       const { pages } = await this.pages();
       const pgi = pages.findIndex(p => p.id.toLowerCase() === String(m.pageId).toLowerCase());
       const hPx = bt - t;
-      const pt = { x: m.a.center.x - m.a.size.width / 2, y: m.a.center.y - m.a.size.height / 2, w: m.a.size.width, h: m.a.size.height - (m.text ? 0 : ANCHOR_PAD_PX / sc) };
+      const kind = m.text ? 'text' : m.image ? 'image' : 'other', calibrating = this.anchorPad[kind] == null;
+      const pad = await this.anchorPadPx(m, sc, pgi + 1);
+      if (calibrating) { // calibration tapped around and deselected: select the item again for the caller
+        await this.p.evaluate(() => { window.__gnMenu = null; });
+        await this.p.mouse.click(x, y);
+        await this.p.waitForFunction(id => window.__gnMenu?.itemIds?.[0] === id, m.ids[0], { timeout: 3000 }).catch(() => fail('could not re-select the item after calibration'));
+        await this.sleep(300);
+      }
+      const pt = { x: m.a.center.x - m.a.size.width / 2, y: m.a.center.y - m.a.size.height / 2, w: m.a.size.width, h: m.a.size.height - pad / sc };
       return {
         id: m.ids[0], ids: m.ids, type: m.image ? 'image' : m.text ? 'text' : 'other', page: pgi + 1,
         x: round((l + r) / 2 - w / 2), y: t + 1, /* centre-based: handles widen the outline symmetrically */ w: round(w), h: hPx, clipped, pt: rnd(pt), widthPt: round(pt.w),
@@ -388,7 +471,7 @@ export class Editor {
   }
 
   // Quick probe: tap (x,y) and read the item's page rectangle from the selection anchor, without screenshots.
-  // The anchor's x, width and top are exact; its height includes a fixed ANCHOR_PAD_PX screen px for the menu.
+  // The anchor's x, width and top are exact; its height includes a fixed number of screen px for the menu.
   async probeAt(x, y) {
     await this.deselect();
     await this.p.evaluate(() => { window.__gnMenu = null; });
@@ -402,8 +485,38 @@ export class Editor {
     const s = await this.scale(), a = m.a;
     const { pages } = await this.pages();
     const page = pages.findIndex(p => p.id.toLowerCase() === String(m.pageId).toLowerCase()) + 1;
-    const pt = { x: a.center.x - a.size.width / 2, y: a.center.y - a.size.height / 2, w: a.size.width, h: a.size.height - (m.text ? 0 : ANCHOR_PAD_PX / s) };
+    const pt = { x: a.center.x - a.size.width / 2, y: a.center.y - a.size.height / 2, w: a.size.width, h: a.size.height - (await this.anchorPadPx(m, s, page)) / s };
     return { id: m.ids[0], ids: m.ids, type: m.image ? 'image' : m.text ? 'text' : 'other', page, pt: rnd(pt) };
+  }
+
+  // Screen px the anchor adds to an item's height, for this kind of item. Measured once: the same item is tapped
+  // at two zoom levels; the anchor's height in points is h + pad/scale, so pad = dH / d(1/scale).
+  async anchorPadPx(m, s1, pageNo) {
+    const kind = m.text ? 'text' : m.image ? 'image' : 'other';
+    if (this.anchorPad[kind] != null) return this.anchorPad[kind];
+    const doc = await this.doc(), saved = this.lastShown, a = m.a;
+    const s2 = s1 * 1.6;
+    try {
+      await this.p.evaluate(([d, s]) => window.__gnApi.setDocumentScale(d, s), [doc, s2]); await this.sleep(600);
+      await this.showRect(pageNo, { x: a.center.x - 40, y: a.center.y - a.size.height / 2, w: 80, h: 80 });
+      await this.deselect(); await this.p.evaluate(() => { window.__gnMenu = null; });
+      // tap just below the item's top edge, on its centre line (inside the item whatever its height)
+      await this.p.mouse.click(...this.toScreen(a.center.x, a.center.y - a.size.height / 2 + 6 / s1));
+      const b = await this.p.waitForFunction(() => window.__gnMenu?.anchor && window.__gnMenu, null, { timeout: 3000, polling: 50 }).then(h => h.jsonValue()).catch(() => null);
+      const sb = await this.scale();
+      if (!b || b.itemIds[0] !== m.ids[0]) fail('calibration: could not select the same item again');
+      const pad = (a.size.height - b.anchor.size.height) / (1 / s1 - 1 / sb);
+      if (!(pad > -1 && pad < 400)) fail(`calibration gave an implausible menu padding (${round(pad)} px)`);
+      this.anchorPad[kind] = Math.max(0, pad);
+    } catch (e) {
+      this.anchorPad[kind] = null;
+      throw e;
+    } finally {
+      await this.p.evaluate(([d, s]) => window.__gnApi.setDocumentScale(d, s), [doc, s1]); await this.sleep(600);
+      await this.deselect();
+      if (saved) await this.showRect(saved.pageNo, saved.r);
+    }
+    return this.anchorPad[kind];
   }
 
   async measure(x, y, expectId) {
@@ -518,11 +631,12 @@ export class Editor {
 
   // Fallback when the internals are missing: the toolbar's image button, then drag into place.
   async insertViaToolbar(file) {
-    const t = await this.toolbar();
+    // the image button: found by name through the store when possible, else the usual 6th toolbar button
+    const imageButton = await this.toolButton('image').catch(async () => (await this.toolbar())[5]);
     await this.p.keyboard.press('Escape'); await this.sleep(400);
     await this.p.evaluate(() => { window.__gnMenu = null; });
     const before = await this.shot();
-    const [chooser] = await Promise.all([this.p.waitForEvent('filechooser', { timeout: 8000 }), this.p.mouse.click(...t[5])]);
+    const [chooser] = await Promise.all([this.p.waitForEvent('filechooser', { timeout: 8000 }), this.p.mouse.click(...imageButton)]);
     await chooser.setFiles(file); await this.sleep(3500); await this.blur();
     const id = await this.p.evaluate(() => window.__gnMenu?.itemIds?.[0]);
     if (!id) fail('insert: the new image did not get selected');
@@ -596,7 +710,6 @@ export class Editor {
   async listItems(pageNo, { maxProbes = 120 } = {}) {
     this.need('api');
     const pg = await this.pageByNumber(pageNo);
-    const expected = await this.counts(pageNo);
     await this.lassoTool();
     const s = await this.scale(), c = await this.canvas();
     const stepX = c.w / s - 40 / s, stepY = c.h / s - 40 / s;
@@ -610,19 +723,30 @@ export class Editor {
       const png = PNG.sync.read(await this.settle(3000));
       const [px0, py0] = this.toScreen(bx, by), [px1, py1] = this.toScreen(bx + bw, by + bh);
       const region = [Math.max(px0, c.x + 2), Math.max(py0, c.y + 2), Math.min(px1, c.x + c.w - 2), Math.min(py1, c.y + c.h - 2)];
-      const skip = [[0, 0, 110, 110], [0, vh - 80, 110, vh]]; // undo bubble, page indicator
+      const skip = await this.overlays(); // undo bubble etc.
       const known = () => { for (const it of items.values()) { const [a, b] = this.toScreen(it.pt.x, it.pt.y), [e, f] = this.toScreen(it.pt.x + it.pt.w, it.pt.y + it.pt.h); skip.push([a - 2, b - 2, e + 2, f + 2]); } };
       known();
-      for (const blob of inkBlobs(png, region, skip)) {
-        const [mx, my] = [(blob.rect[0] + blob.rect[2]) / 2, (blob.rect[1] + blob.rect[3]) / 2];
-        if (skip.some(r => mx >= r[0] && mx <= r[2] && my >= r[1] && my <= r[3])) continue; // inside an item found meanwhile
-        if (++probes > maxProbes) break;
-        const r = await this.probeAt(...blob.at);
-        if (!r || r.page !== pageNo) continue;
-        if (!items.has(r.id)) { items.set(r.id, { id: r.id, type: r.type, pt: r.pt }); const [a, b] = this.toScreen(r.pt.x, r.pt.y), [e, f] = this.toScreen(r.pt.x + r.pt.w, r.pt.y + r.pt.h); skip.push([a - 2, b - 2, e + 2, f + 2]); }
+      // Items that touch or overlap form one ink cluster, and one tap finds only one of them: after each pass,
+      // mask the items found and look at the remaining ink again, until nothing new turns up.
+      const tapped = [];
+      for (let pass = 0; pass < 6 && probes <= maxProbes; pass++) {
+        let found = 0;
+        for (const blob of inkBlobs(png, region, skip)) {
+          const [mx, my] = [(blob.rect[0] + blob.rect[2]) / 2, (blob.rect[1] + blob.rect[3]) / 2];
+          if (skip.some(r => mx >= r[0] && mx <= r[2] && my >= r[1] && my <= r[3])) continue; // inside an item found meanwhile
+          if (tapped.some(([x, y]) => Math.hypot(x - blob.at[0], y - blob.at[1]) < 6)) continue; // tapped before: nothing new there
+          if (++probes > maxProbes) break;
+          tapped.push(blob.at);
+          const r = await this.probeAt(...blob.at);
+          if (!r || r.page !== pageNo || items.has(r.id)) continue;
+          items.set(r.id, { id: r.id, type: r.type, pt: r.pt }); found++;
+          const [a, b] = this.toScreen(r.pt.x, r.pt.y), [e, f] = this.toScreen(r.pt.x + r.pt.w, r.pt.y + r.pt.h); skip.push([a - 2, b - 2, e + 2, f + 2]);
+        }
+        if (!found) break;
       }
     }
     await this.deselect();
+    const expected = await this.counts(pageNo); // after the page was shown: GoodNotes loads page contents lazily
     const list = [...items.values()].sort((a, b) => a.pt.y - b.pt.y || a.pt.x - b.pt.x);
     const images = list.filter(it => it.type === 'image').length;
     const out = { page: pageNo, pageSizePt: [round(pg.width), round(pg.height)], count: list.length, items: list, goodnotesCounts: expected, truncated: probes > maxProbes };
@@ -898,7 +1022,7 @@ export class Editor {
   async addPage(position = 'after_current') { return this.native('add_page', { position }); }
 
   // A text box whose top-left corner is exactly at (leftPt, topPt) on the page. Uses GoodNotes' text tool: a
-  // click creates a box whose corner is TEXT_CLICK_OFFSET page points up-left of the click, at any zoom.
+  // click creates a box whose corner is a fixed offset up-left of the click (learned from the boxes made).
   // Lines are separated by "\n". The font is GoodNotes' default (24 pt).
   async addText(pageNo, leftPt, topPt, text) {
     this.need('api');
@@ -907,20 +1031,30 @@ export class Editor {
     if (leftPt < 0 || topPt < 0 || leftPt > pg.width - 20 || topPt > pg.height - 20) fail(`position ${leftPt},${topPt} is outside page ${pageNo}`);
     await this.lassoTool();
     await this.showRect(pageNo, { x: leftPt - 40, y: topPt - 40, w: 500, h: 240 });
-    const t = await this.toolbar();
-    await this.p.mouse.click(...t[3]); await this.sleep(400);
-    if (await this.p.evaluate(() => goodNotesWasmApi.editor.getSelectedTool()) !== 'text') { await this.lassoTool(); fail('could not select the text tool'); }
     try {
-      await this.p.evaluate(() => { window.__gnMenu = null; });
-      await this.p.mouse.click(...this.toScreen(leftPt + TEXT_CLICK_OFFSET, topPt + TEXT_CLICK_OFFSET)); await this.sleep(800);
-      if (!(await this.p.evaluate(() => document.activeElement?.isContentEditable))) fail('no text box opened at that position (is there an item?)');
-      await this.p.keyboard.type(String(text), { delay: 10 }); await this.sleep(300);
-      await this.p.keyboard.press('Escape');
-      const m = await this.p.waitForFunction(() => window.__gnMenu?.anchor && window.__gnMenu, null, { timeout: 3000 }).then(h => h.jsonValue()).catch(() => null);
-      if (!m) fail('the text box was not created');
-      const a = m.anchor; // text boxes report their real height (no menu padding)
-      const pt = rnd({ x: a.center.x - a.size.width / 2, y: a.center.y - a.size.height / 2, w: a.size.width, h: a.size.height });
-      return { id: m.itemIds[0], page: pageNo, pt, errorPt: round(Math.max(Math.abs(pt.x - leftPt), Math.abs(pt.y - topPt))) };
+      for (let attempt = 0; ; attempt++) {
+        await this.selectTool('text');
+        await this.p.evaluate(() => { window.__gnMenu = null; });
+        const click = [leftPt + this.textOffset, topPt + this.textOffset];
+        await this.p.mouse.click(...this.toScreen(...click)); await this.sleep(800);
+        if (!(await this.p.evaluate(() => document.activeElement?.isContentEditable))) fail('no text box opened at that position (is there an item?)');
+        await this.p.keyboard.type(String(text), { delay: 10 }); await this.sleep(300);
+        await this.p.keyboard.press('Escape');
+        const m = await this.p.waitForFunction(() => window.__gnMenu?.anchor && window.__gnMenu, null, { timeout: 3000 }).then(h => h.jsonValue()).catch(() => null);
+        if (!m) fail('the text box was not created');
+        const a = m.anchor; // text boxes report their real height (no menu padding)
+        const pt = rnd({ x: a.center.x - a.size.width / 2, y: a.center.y - a.size.height / 2, w: a.size.width, h: a.size.height });
+        const err = Math.max(Math.abs(pt.x - leftPt), Math.abs(pt.y - topPt));
+        // learn the click offset from this box; if it was off, undo it and make it again
+        this.textOffset = ((click[0] - pt.x) + (click[1] - pt.y)) / 2;
+        if (err <= 1 || attempt >= 1) return { id: m.itemIds[0], page: pageNo, pt, errorPt: round(err), attempts: attempt + 1 };
+        // remove the misplaced box (still selected): Backspace, checked with GoodNotes' text-box count
+        const boxes = async () => (await this.counts(pageNo))?.textbox ?? 0, n = await boxes();
+        await this.blur(); await this.p.keyboard.press('Backspace'); await this.sleep(500);
+        if (await boxes() >= n) { await this.selectTool('lasso'); await this.undo(1); await this.sleep(300); }
+        if (await boxes() >= n) fail(`a text box was created ${round(err)} pt off target and could not be removed (id ${m.itemIds[0]})`);
+        await this.showRect(pageNo, { x: leftPt - 40, y: topPt - 40, w: 500, h: 240 });
+      }
     } finally {
       await this.lassoTool(); await this.deselect();
     }
