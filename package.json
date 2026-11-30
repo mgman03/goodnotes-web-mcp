@@ -1,6 +1,6 @@
 {
   "name": "goodnotes-web-mcp",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "MCP server and CLI that let AI assistants edit GoodNotes notebooks through GoodNotes Web: place images at exact positions, lay out slides, list items, search handwriting, undo. Synced to all devices.",
   "type": "module",
   "bin": {
