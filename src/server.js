@@ -81,7 +81,7 @@ export async function startServer() {
   tool('goodnotes_item_at', `Identify the item at a screen point: id, type (image/other), page, rectangle on screen and in page points. ${SCREEN}`,
     { x: sx, y: sy }, async (ed, { x, y }) => json(await ed.itemAt(x, y)), { readOnlyHint: true });
 
-  tool('goodnotes_list_items', `List every item on a page (images, handwriting groups, text boxes) with id, type and page-point rectangle, sorted top to bottom. Scans the page and taps each item, so it takes a few seconds per item. ${PAGE}`,
+  tool('goodnotes_list_items', `List the images on a page with id and exact page-point rectangle, sorted top to bottom, plus GoodNotes' own item counts per type (images, pen/highlighter strokes, ...); a warning is added if an image was missed. Text boxes and handwriting on top of images are only counted, not listed. Takes about a second per image. ${PAGE}`,
     { page: page.optional().describe('default: current page') },
     async (ed, a) => json(await ed.listItems(a.page ?? (await ed.pages()).current + 1)), { readOnlyHint: true });
 
@@ -165,6 +165,10 @@ export async function startServer() {
   tool('goodnotes_add_page', 'Add a page to the open document (GoodNotes\' own add-page).',
     { position: z.enum(['after_current', 'before_current', 'after_last']).optional() },
     async (ed, a) => json(await ed.addPage(a.position || 'after_current')));
+
+  tool('goodnotes_add_text', `Add a text box (a label, caption, note) whose top-left corner is exactly at a page position. Use "\\n" for line breaks. Default GoodNotes font, 24 pt. Returns its id and page rectangle. ${PAGE}`,
+    { page: z.number().int().min(1), left_pt: z.number(), top_pt: z.number(), text: z.string().min(1) },
+    async (ed, a) => json(await ed.addText(a.page, a.left_pt, a.top_pt, a.text)));
 
   tool('goodnotes_native_tool',
     'Call one of GoodNotes Web\'s own built-in tools (its WebMCP server), e.g. duplicate_page, move_page, delete_page, add_sticky_note, list_library_items, open_document, create_document. Call without `name` to list them with their input schemas. Some are destructive (delete_page, clear_page, move_to_trash): only use those when the user asked for it.',

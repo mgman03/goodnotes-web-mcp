@@ -25,6 +25,7 @@ Screen points (x,y) are CSS px of the current view; page points (pt) are measure
   delete <x,y> --id id
   undo [steps] | redo [steps]
   search <text> | text [page]
+  label <page,left,top> <text...>              text box with its top-left at a page position (pt)
   overview [pages...] --out f.png
   add-page [after_current|before_current|after_last]
   native [name] [json-args]                    GoodNotes' own built-in tools (no name: list them)
@@ -88,6 +89,7 @@ if (cmd === 'serve') {
         case 'delete': return ed.deleteItem(...nums(pos[0]), opt.id);
         case 'undo': return ed.undo(Number(pos[0] || 1));
         case 'redo': return ed.redo(Number(pos[0] || 1));
+        case 'label': { const [pg, l, t] = nums(pos[0]); return ed.addText(pg, l, t, pos.slice(1).join(' ').replace(/\\n/g, '\n')); }
         case 'search': return ed.search(pos.join(' '));
         case 'text': return ed.readText(pos[0] ? Number(pos[0]) : undefined);
         case 'overview': {

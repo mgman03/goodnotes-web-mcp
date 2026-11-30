@@ -23,6 +23,9 @@ your notebook next to your handwritten notes.
     snapping off while something is dragged.
   - **GoodNotes' built-in WebMCP tools** (add/duplicate/move pages, search, sticky notes, ...) normally need
     a Chrome flag; here they are available as one passthrough tool.
+- **Text boxes** are created with GoodNotes' text tool at an exact page position.
+- The page↔screen mapping is measured from the page's border on screen, so positions are exact at any zoom.
+  Item rectangles come from the editor's own selection data (exact to 0.1 pt), not from screenshots.
 - Moving or resizing existing items still uses the mouse, and every result is checked against what the
   editor reports, using item ids.
 - Tools that change the view return a **screenshot**, so the assistant sees what it did.
@@ -78,7 +81,7 @@ latest screenshot. Pages are numbered from 1.
 | `goodnotes_go_to_page` | Show page N from its top |
 | `goodnotes_show_area` | Centre a page rectangle in the view; returns the page→screen mapping |
 | `goodnotes_page_overview` | Thumbnails of all (or some) pages tiled into one image |
-| `goodnotes_list_items` | Every item on a page with id, type and page rectangle |
+| `goodnotes_list_items` | The images on a page with id and exact page rectangle, plus GoodNotes' item counts (strokes, images, ...) |
 | `goodnotes_item_at` | Id, type, page and rectangle of the item at a screen point |
 | `goodnotes_place_image` | Insert a PNG/JPEG `at` a page position, or `below` / `right_of` / `left_of` another item (edge- or centre-aligned, gap in points), or `replace` it |
 | `goodnotes_place_in_layout` | Insert into a row layout: `append` to the last row (vertically centred) or start a `new_row` |
@@ -90,6 +93,7 @@ latest screenshot. Pages are numbered from 1.
 | `goodnotes_undo` / `goodnotes_redo` | GoodNotes' own undo and redo |
 | `goodnotes_search` | Search handwriting and PDF text (matches with page and rectangle) |
 | `goodnotes_read_text` | Recognised handwriting and PDF text per page |
+| `goodnotes_add_text` | A text box (label, caption) with its top-left at an exact page position |
 | `goodnotes_add_page` | Add a page after the current or last page |
 | `goodnotes_native_tool` | Call any of GoodNotes' 32 built-in tools (no name: list them) |
 
@@ -109,7 +113,8 @@ Or set `GOODNOTES_HEADLESS=0` to show the managed browser window.
 The same operations are available from the command line (`npx goodnotes-web-mcp help`), e.g.
 
 ```sh
-goodnotes-web-mcp list 3                                   # items on page 3
+goodnotes-web-mcp list 3                                   # images on page 3
+goodnotes-web-mcp label 3,40,1400 "Bayes' rule\nrecap"    # text box at (40, 1400) pt
 goodnotes-web-mcp place slide.png --at 3,40,1450 --width 314
 goodnotes-web-mcp layout slide2.png --page 3 --gap 24      # next to the last slide of the last row
 goodnotes-web-mcp overview --out pages.png
@@ -133,11 +138,9 @@ the MCP server or attach to a running Chrome.
 ## Known limitations
 
 - Images are not searchable: only handwriting and PDF text are.
-- `list_items` finds items by scanning the page and tapping each cluster of ink, so it takes a few seconds
-  per item, and heights are measured on screen (±2 pt at normal zoom).
-- Text boxes cannot be placed at a position; GoodNotes' add-text call ignores the position it is given.
-- Some images with transparency are drawn black in `page_overview` thumbnails. This is GoodNotes'
-  low-zoom rendering; the notebook itself is fine.
+- `list_items` lists images only. Text boxes cannot be selected with a tap, and handwriting drawn on top of an
+  image selects the image; both are included in the per-type counts. It takes about a second per image.
+- Text boxes use GoodNotes' default font and size (24 pt); change them in GoodNotes afterwards if needed.
 - Only one process can use a browser profile at a time. If you also open that profile in a normal Chrome
   window, close it or use `GOODNOTES_CDP_URL`.
 - If GoodNotes' internals are not found (after a GoodNotes update), image placement falls back to the

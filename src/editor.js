@@ -164,6 +164,11 @@ async function install() {
   return res;
 }
 
+// The selection anchor's height includes this many screen px (room for the floating menu), at every zoom.
+const ANCHOR_PAD_PX = 56;
+// The text tool puts a new box's top-left corner this many page points up and left of the click.
+const TEXT_CLICK_OFFSET = 30.5;
+
 export class Editor {
   constructor(page, { documentId } = {}) {
     this.p = page;
@@ -244,8 +249,13 @@ export class Editor {
 
   blur() { return this.p.evaluate(() => document.activeElement?.blur?.()); }
   async lassoTool() { const t = await this.toolbar(); await this.p.mouse.click(...t[0]); await this.sleep(300); await this.blur(); }
-  // Escape does not clear a lasso selection; a tap on an empty spot does.
-  async deselect() { await this.p.keyboard.press('Escape'); const c = await this.canvas(); await this.p.mouse.click(c.x + 8, c.y + c.h / 2); await this.sleep(400); }
+    // Switching to the pen and back clears any selection without touching the canvas (a tap on the canvas could
+  // land on an item when zoomed in).
+  async deselect() {
+    await this.p.keyboard.press('Escape');
+    const t = await this.toolbar();
+    await this.p.mouse.click(...t[1]); await this.sleep(250); await this.p.mouse.click(...t[0]); await this.sleep(350); await this.blur();
+  }
   async shot() { return PNG.sync.read(await this.p.screenshot({ scale: 'css' })); }
 
   // Wait until the canvas stops changing (GoodNotes redraws asynchronously), then return a PNG buffer.
@@ -277,12 +287,16 @@ export class Editor {
     await this.sleep(700);
     const s2 = await this.scale();
     this.t = { page: pageNo, s: s2, ox: c.x + c.w / 2 - cx * s2, oy: c.y + c.h / 2 - cy * s2 };
+    await this.deselect();
+    let png = await this.shot();
+    // The view often cannot scroll sideways far enough to centre the rect (page narrower than the window, or
+    // the rect near a page edge). Take the horizontal mapping from the page's 1-px grey border on screen.
+    this.t.ox = this.pageLeftOnScreen(png, c, pg.width * s2, pg.height * s2) ?? this.t.ox;
     // At the start/end of the document the view cannot scroll far enough to centre the rect: find the page's
     // real top (first page) or bottom (last page) edge on screen and correct the mapping from it.
     const { pages } = await this.pages();
     if (pg.index === 0 || pg.index === pages.length - 1) {
-      await this.deselect();
-      const png = await this.shot(), W = png.width;
+      const W = png.width;
       const xl = Math.max(c.x, this.t.ox + 4), xr = Math.min(c.x + c.w, this.t.ox + pg.width * s2 - 4);
       const inside = y => { // the page is white (with a light grid); the area around it is grey
         let mx = 0; for (let k = 0; k <= 24; k++) { const x = Math.round(xl + (xr - xl) * k / 24), i = (y * W + x) * 4; mx = Math.max(mx, Math.min(png.data[i], png.data[i + 1], png.data[i + 2])); }
@@ -297,6 +311,40 @@ export class Editor {
       }
     }
     return this.t;
+  }
+
+  // Screen x of the page's left edge, found from its border: grey background (with a soft shadow), a dark line
+  // (anti-aliased, so it may be spread over 2-3 px), then the white page. A slide's own frame is light on both
+  // sides, so it does not match. Sub-pixel: the line's centre is the darkness-weighted mean of the dip, and the
+  // median over many rows is used. Returns null if neither side of the page is visible.
+  pageLeftOnScreen(png, c, wPx, hPx) {
+    const W = png.width, v = (x, y) => { const i = (y * W + x) * 4; return Math.min(png.data[i], png.data[i + 1], png.data[i + 2]); };
+    const y0 = Math.max(c.y + 4, this.t.oy + 8), y1 = Math.min(c.y + c.h - 4, this.t.oy + hPx - 8);
+    if (y1 - y0 < 40) return null;
+    const rows = Array.from({ length: 30 }, (_, k) => Math.round(y0 + (y1 - y0) * k / 29));
+    const bg = m => m >= 216 && m <= 236, x0 = Math.max(6, Math.ceil(c.x)), x1 = Math.min(W - 7, Math.floor(c.x + c.w) - 1);
+    const centre = (x, y) => { let sw = 0, sx = 0; for (let k = -1; k <= 1; k++) { const w = Math.max(0, 222 - v(x + k, y)); sw += w; sx += w * (x + k); } return sx / sw + 0.5; };
+    const Ls = [], Rs = [];
+    for (const y of rows) {
+      for (let x = x0; x <= x1; x++) {
+        const m = v(x, y); if (m > 212 || m > v(x - 1, y) || m > v(x + 1, y)) continue; // a local dark dip
+        if (bg(v(x - 4, y)) && bg(v(x - 5, y)) && v(x + 3, y) >= 245 && v(x + 4, y) >= 245) Ls.push(centre(x, y));
+        if (bg(v(x + 4, y)) && bg(v(x + 5, y)) && v(x - 3, y) >= 245 && v(x - 4, y) >= 245) Rs.push(centre(x, y));
+      }
+    }
+    const pick = a => { // the most common position (within 1 px), if it is found in most rows
+      if (!a.length) return null;
+      let best = null, n = 0;
+      for (const p of a) { const k = a.filter(q => Math.abs(q - p) <= 1).length; if (k > n) { n = k; best = p; } }
+      if (n < rows.length * 0.6) return null;
+      const near = a.filter(q => Math.abs(q - best) <= 1).sort((p, q) => p - q);
+      return near[near.length >> 1];
+    };
+    const L = pick(Ls), R = pick(Rs);
+    if (L != null && R != null) return (L + R) / 2 - wPx / 2; // both edges: centre-based, the line offsets cancel
+    if (L != null) return L + 1;   // the border line sits about 1 px outside the page
+    if (R != null) return R - 1 - wPx;
+    return null;
   }
 
   async showPageTop(pageNo) {
@@ -318,7 +366,7 @@ export class Editor {
       const m = await this.p.evaluate(() => {
         const m = window.__gnMenu; if (!m?.itemIds?.length) return null;
         const opts = [...(m.objectMenuOptions || []).flat(), ...(m.objectContextMenuOptions || []).flat()].map(o => o.option);
-        return { ids: m.itemIds, pageId: m.pageId, a: m.anchor, image: opts.includes('cropImage') };
+        return { ids: m.itemIds, pageId: m.pageId, a: m.anchor, image: opts.includes('cropImage'), text: opts.includes('changeFontSize') };
       });
       if (!m) { if (attempt === 0) continue; return null; }
       const [t, bt, l, r, H, W] = outline(a, await this.shot());
@@ -330,13 +378,32 @@ export class Editor {
       const { pages } = await this.pages();
       const pgi = pages.findIndex(p => p.id.toLowerCase() === String(m.pageId).toLowerCase());
       const hPx = bt - t;
-      const pt = { x: m.a.center.x - m.a.size.width / 2, y: m.a.center.y - m.a.size.height / 2, w: m.a.size.width, h: clipped ? null : hPx / sc };
+      const pt = { x: m.a.center.x - m.a.size.width / 2, y: m.a.center.y - m.a.size.height / 2, w: m.a.size.width, h: m.a.size.height - (m.text ? 0 : ANCHOR_PAD_PX / sc) };
       return {
-        id: m.ids[0], ids: m.ids, type: m.image ? 'image' : 'other', page: pgi + 1,
+        id: m.ids[0], ids: m.ids, type: m.image ? 'image' : m.text ? 'text' : 'other', page: pgi + 1,
         x: round((l + r) / 2 - w / 2), y: t + 1, /* centre-based: handles widen the outline symmetrically */ w: round(w), h: hPx, clipped, pt: rnd(pt), widthPt: round(pt.w),
       };
     }
     fail(`could not measure the item at ${x},${y} reliably`);
+  }
+
+  // Quick probe: tap (x,y) and read the item's page rectangle from the selection anchor, without screenshots.
+  // The anchor's x, width and top are exact; its height includes a fixed ANCHOR_PAD_PX screen px for the menu.
+  async probeAt(x, y) {
+    await this.deselect();
+    await this.p.evaluate(() => { window.__gnMenu = null; });
+    await this.p.mouse.click(x, y);
+    const m = await this.p.waitForFunction(() => {
+      const m = window.__gnMenu; if (!m?.itemIds?.length || !m.anchor) return null;
+      const opts = [...(m.objectMenuOptions || []).flat(), ...(m.objectContextMenuOptions || []).flat()].map(o => o.option);
+      return { ids: m.itemIds, pageId: m.pageId, a: m.anchor, image: opts.includes('cropImage'), text: opts.includes('changeFontSize') };
+    }, null, { timeout: 1500, polling: 50 }).then(h => h.jsonValue()).catch(() => null);
+    if (!m) return null;
+    const s = await this.scale(), a = m.a;
+    const { pages } = await this.pages();
+    const page = pages.findIndex(p => p.id.toLowerCase() === String(m.pageId).toLowerCase()) + 1;
+    const pt = { x: a.center.x - a.size.width / 2, y: a.center.y - a.size.height / 2, w: a.size.width, h: a.size.height - (m.text ? 0 : ANCHOR_PAD_PX / s) };
+    return { id: m.ids[0], ids: m.ids, type: m.image ? 'image' : m.text ? 'text' : 'other', page, pt: rnd(pt) };
   }
 
   async measure(x, y, expectId) {
@@ -496,7 +563,7 @@ export class Editor {
   // Show a rectangle of a page (page points); returns the mapping so screen positions can be computed.
   async showArea(pageNo, x, y, w, h) {
     const t = await this.showRect(pageNo, { x, y, w, h });
-    return { page: pageNo, scale: round(t.s), screenOfPageOrigin: [round(t.ox), round(t.oy)], note: 'screen = origin + pagePoint * scale' };
+    return { page: pageNo, scale: +t.s.toFixed(5), screenOfPageOrigin: [round(t.ox), round(t.oy)], note: 'screen = origin + pagePoint * scale' };
   }
 
   async view({ scrollX = 0, scrollY = 0, zoomSteps = 0, at } = {}) {
@@ -518,43 +585,49 @@ export class Editor {
     return r;
   }
 
-  // Every item on a page (images, handwriting groups, text boxes), with page-point rectangles.
-  // Found by scanning the page for ink and tapping each cluster, so it takes a few seconds per item.
-  async listItems(pageNo, { maxProbes = 80 } = {}) {
+  // The images on a page (and any free-standing ink a tap selects), with exact page-point rectangles. Found by
+  // scanning the page for ink and tapping each cluster once (the editor reports the tapped item's rectangle);
+  // GoodNotes' own per-type item counts tell whether an image was missed. A tap does not select text boxes.
+  async counts(pageNo) {
+    const pg = await this.pageByNumber(pageNo), doc = await this.doc();
+    return this.p.evaluate(([d, id]) => { try { return window.__gnApi.getClearPageItemCounts(d, id); } catch { return null; } }, [doc, pg.id]);
+  }
+
+  async listItems(pageNo, { maxProbes = 120 } = {}) {
     this.need('api');
     const pg = await this.pageByNumber(pageNo);
-    await this.lassoTool(); await this.deselect();
+    const expected = await this.counts(pageNo);
+    await this.lassoTool();
     const s = await this.scale(), c = await this.canvas();
     const stepX = c.w / s - 40 / s, stepY = c.h / s - 40 / s;
     const nx = Math.max(1, Math.ceil(pg.width / stepX)), ny = Math.max(1, Math.ceil(pg.height / stepY));
     const items = new Map(); let probes = 0;
+    const [, vh] = await this.viewport();
     for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
       const bw = Math.min(stepX, pg.width), bh = Math.min(stepY, pg.height);
       const bx = Math.min(i * stepX, pg.width - bw), by = Math.min(j * stepY, pg.height - bh);
       await this.showRect(pageNo, { x: bx, y: by, w: bw, h: bh });
-      await this.deselect(); await this.settle(3000);
-      const png = await this.shot();
+      const png = PNG.sync.read(await this.settle(3000));
       const [px0, py0] = this.toScreen(bx, by), [px1, py1] = this.toScreen(bx + bw, by + bh);
       const region = [Math.max(px0, c.x + 2), Math.max(py0, c.y + 2), Math.min(px1, c.x + c.w - 2), Math.min(py1, c.y + c.h - 2)];
-      const [vw, vh] = await this.viewport();
       const skip = [[0, 0, 110, 110], [0, vh - 80, 110, vh]]; // undo bubble, page indicator
-      for (const it of items.values()) if (it.pt.h != null) { const [a, b] = this.toScreen(it.pt.x, it.pt.y), [e, f] = this.toScreen(it.pt.x + it.pt.w, it.pt.y + it.pt.h); skip.push([a - 2, b - 2, e + 2, f + 2]); }
-      const found = []; // screen rects found in this band
+      const known = () => { for (const it of items.values()) { const [a, b] = this.toScreen(it.pt.x, it.pt.y), [e, f] = this.toScreen(it.pt.x + it.pt.w, it.pt.y + it.pt.h); skip.push([a - 2, b - 2, e + 2, f + 2]); } };
+      known();
       for (const blob of inkBlobs(png, region, skip)) {
-        const [bx0, by0, bx1, by1] = blob.rect, mx = (bx0 + bx1) / 2, my = (by0 + by1) / 2;
-        if (found.some(r => mx >= r[0] && mx <= r[2] && my >= r[1] && my <= r[3])) continue;
+        const [mx, my] = [(blob.rect[0] + blob.rect[2]) / 2, (blob.rect[1] + blob.rect[3]) / 2];
+        if (skip.some(r => mx >= r[0] && mx <= r[2] && my >= r[1] && my <= r[3])) continue; // inside an item found meanwhile
         if (++probes > maxProbes) break;
-        const r = await this.selectAt(...blob.at).catch(() => null);
-        if (!r) continue;
-        found.push([r.x - 2, r.y - 2, r.x + r.w + 2, r.y + r.h + 2]);
-        const prev = items.get(r.id);
-        if (!prev || (prev.pt.h == null && r.pt.h != null)) items.set(r.id, { id: r.id, type: r.type, pt: r.pt });
+        const r = await this.probeAt(...blob.at);
+        if (!r || r.page !== pageNo) continue;
+        if (!items.has(r.id)) { items.set(r.id, { id: r.id, type: r.type, pt: r.pt }); const [a, b] = this.toScreen(r.pt.x, r.pt.y), [e, f] = this.toScreen(r.pt.x + r.pt.w, r.pt.y + r.pt.h); skip.push([a - 2, b - 2, e + 2, f + 2]); }
       }
-      await this.p.keyboard.press('Escape');
     }
     await this.deselect();
-    const list = [...items.values()].filter(it => it.pt).sort((a, b) => a.pt.y - b.pt.y || a.pt.x - b.pt.x);
-    return { page: pageNo, pageSizePt: [round(pg.width), round(pg.height)], count: list.length, items: list, truncated: probes > maxProbes };
+    const list = [...items.values()].sort((a, b) => a.pt.y - b.pt.y || a.pt.x - b.pt.x);
+    const images = list.filter(it => it.type === 'image').length;
+    const out = { page: pageNo, pageSizePt: [round(pg.width), round(pg.height)], count: list.length, items: list, goodnotesCounts: expected, truncated: probes > maxProbes };
+    if (expected?.image != null && images < expected.image) out.warning = `found ${images} of ${expected.image} images`;
+    return out;
   }
 
   async deleteItem(x, y, id) {
@@ -823,4 +896,33 @@ export class Editor {
   }
 
   async addPage(position = 'after_current') { return this.native('add_page', { position }); }
+
+  // A text box whose top-left corner is exactly at (leftPt, topPt) on the page. Uses GoodNotes' text tool: a
+  // click creates a box whose corner is TEXT_CLICK_OFFSET page points up-left of the click, at any zoom.
+  // Lines are separated by "\n". The font is GoodNotes' default (24 pt).
+  async addText(pageNo, leftPt, topPt, text) {
+    this.need('api');
+    if (!text) fail('text is empty');
+    const pg = await this.pageByNumber(pageNo);
+    if (leftPt < 0 || topPt < 0 || leftPt > pg.width - 20 || topPt > pg.height - 20) fail(`position ${leftPt},${topPt} is outside page ${pageNo}`);
+    await this.lassoTool();
+    await this.showRect(pageNo, { x: leftPt - 40, y: topPt - 40, w: 500, h: 240 });
+    const t = await this.toolbar();
+    await this.p.mouse.click(...t[3]); await this.sleep(400);
+    if (await this.p.evaluate(() => goodNotesWasmApi.editor.getSelectedTool()) !== 'text') { await this.lassoTool(); fail('could not select the text tool'); }
+    try {
+      await this.p.evaluate(() => { window.__gnMenu = null; });
+      await this.p.mouse.click(...this.toScreen(leftPt + TEXT_CLICK_OFFSET, topPt + TEXT_CLICK_OFFSET)); await this.sleep(800);
+      if (!(await this.p.evaluate(() => document.activeElement?.isContentEditable))) fail('no text box opened at that position (is there an item?)');
+      await this.p.keyboard.type(String(text), { delay: 10 }); await this.sleep(300);
+      await this.p.keyboard.press('Escape');
+      const m = await this.p.waitForFunction(() => window.__gnMenu?.anchor && window.__gnMenu, null, { timeout: 3000 }).then(h => h.jsonValue()).catch(() => null);
+      if (!m) fail('the text box was not created');
+      const a = m.anchor; // text boxes report their real height (no menu padding)
+      const pt = rnd({ x: a.center.x - a.size.width / 2, y: a.center.y - a.size.height / 2, w: a.size.width, h: a.size.height });
+      return { id: m.itemIds[0], page: pageNo, pt, errorPt: round(Math.max(Math.abs(pt.x - leftPt), Math.abs(pt.y - topPt))) };
+    } finally {
+      await this.lassoTool(); await this.deselect();
+    }
+  }
 }
