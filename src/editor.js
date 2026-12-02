@@ -143,8 +143,23 @@ async function install() {
   res.store = !!w.__gnStore;
   if (w.__gnStore && (!w.__gnApi || !w.__gnTools)) {
     try {
+      // The server chunk of the build this page is running. After a GoodNotes release the service worker
+      // caches the next build alongside the running one; importing that would give an uninitialised editor.
       let url = null;
-      try { for (const k of await caches.keys()) for (const r of await (await caches.open(k)).keys()) if (/\/assets\/server-[\w-]+\.js$/.test(r.url)) url = r.url; } catch {}
+      const entries = [...document.scripts].map(s => s.src).filter(u => /\/assets\/index-[\w-]+\.js$/.test(u));
+      try {
+        for (const k of await caches.keys()) {
+          const urls = (await (await caches.open(k)).keys()).map(r => r.url);
+          if (!entries.some(e => urls.includes(e))) continue; // a cache of another build
+          url = urls.find(u => /\/assets\/server-[\w-]+\.js$/.test(u)) || null;
+          if (url) break;
+        }
+      } catch {}
+      for (const e of entries) { // the entry script may also name the chunk directly
+        if (url) break;
+        const m = (await (await fetch(e)).text()).match(/["'`](\.\/server-[\w-]+\.js)["'`]/);
+        if (m) url = new URL(m[1], e).href;
+      }
       if (!url) {
         for (const e of performance.getEntriesByType('resource')) {
           if (!/\/assets\/[\w-]+\.js$/.test(e.name)) continue;
